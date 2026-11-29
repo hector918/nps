@@ -26,8 +26,8 @@ func (c *slowConn) Write(p []byte) (int, error) {
 // direction is paced at bytesPerSec.
 func newMuxPair(t *testing.T, bytesPerSec int) (client *Mux, accepted <-chan net.Conn) {
 	// Closing a mux trips the race detector on flags upstream never
-	// synchronised (Mux.IsClose, window.closeOp, conn.isClose), none of them
-	// part of the write queue under test. CI runs these without -race.
+	// synchronised (window.closeOp, conn.isClose; Mux.IsClosed is now atomic),
+	// none of them part of the write queue under test. CI runs these without -race.
 	if raceEnabled {
 		t.Skip("closing a mux races on upstream's unsynchronised close flags")
 	}

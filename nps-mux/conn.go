@@ -78,7 +78,7 @@ func (s *conn) closeProcess() {
 	s.isClose = true
 	close(s.closedCh)
 	s.receiveWindow.mux.connMap.Delete(s.connId)
-	if !s.receiveWindow.mux.IsClose {
+	if !s.receiveWindow.mux.IsClosed() {
 		// if server or user close the conn while reading, will Get a io.EOF
 		// and this Close method will be invoke, send this signal to close other side
 		s.receiveWindow.mux.sendInfo(muxConnClose, s.connId, nil)

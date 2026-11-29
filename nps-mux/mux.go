@@ -37,7 +37,6 @@ type Mux struct {
 	done               chan struct{} // closed by Close; newConnCh is not, since a send on it may be waiting
 	id                 int32
 	closeChan          chan struct{}
-	IsClose            bool
 	counter            *latencyCounter
 	bw                 *bandwidth
 	pingCh             chan []byte
@@ -100,7 +99,19 @@ func NewMuxLiveness(c net.Conn, connType string, pingCheckThreshold int, interva
 // outstanding. A mux that is not is probably dead and not yet known to be, so
 // new work is better sent elsewhere, but it is not closed on this account.
 func (s *Mux) Healthy() bool {
-	return !s.IsClose && atomic.LoadUint32(&s.pingCheckTime) <= 1
+	return !s.IsClosed() && atomic.LoadUint32(&s.pingCheckTime) <= 1
+}
+
+// IsClosed reports whether Close has run, safe to call from another
+// goroutine: Close closes done exactly once (closeOnce), and receiving from
+// an already-closed channel never blocks, so this needs no state of its own.
+func (s *Mux) IsClosed() bool {
+	select {
+	case <-s.done:
+		return true
+	default:
+		return false
+	}
 }
 
 func newMux(c net.Conn, connType string, pingCheckThreshold int, src func() []byte, sink func([]byte), interval time.Duration) *Mux {
@@ -129,7 +140,6 @@ func newMux(c net.Conn, connType string, pingCheckThreshold int, src func() []by
 		newConnCh:          make(chan *conn),
 		done:               make(chan struct{}),
 		bw:                 NewBandwidth(raw),
-		IsClose:            false,
 		connType:           connType,
 		pingCh:             make(chan []byte),
 		pingCheckThreshold: checkThreshold,
@@ -185,13 +195,13 @@ func (s *Mux) NewConnNoWait() (*conn, error) {
 
 // open registers a new stream and sends the frame that opens it.
 func (s *Mux) open() (*conn, error) {
-	if s.IsClose {
+	if s.IsClosed() {
 		return nil, errors.New("the mux has closed")
 	}
 	conn := NewConn(s.getId(), s)
 	//it must be Set before send
 	s.connMap.Set(conn.connId, conn)
-	if s.IsClose {
+	if s.IsClosed() {
 		// closed after the check above: connMap.Close may already have run
 		// and would never see this conn
 		_ = conn.Close()
@@ -202,7 +212,7 @@ func (s *Mux) open() (*conn, error) {
 }
 
 func (s *Mux) Accept() (net.Conn, error) {
-	if s.IsClose {
+	if s.IsClosed() {
 		return nil, errors.New("accpet error,the mux has closed")
 	}
 	select {
@@ -220,7 +230,7 @@ func (s *Mux) Addr() net.Addr {
 // sendInfo queues a frame. The channel it may return is the write queue's
 // backpressure for stream data, see sendQueue.Push.
 func (s *Mux) sendInfo(flag uint8, id int32, data interface{}) (drained <-chan struct{}) {
-	if s.IsClose {
+	if s.IsClosed() {
 		return
 	}
 	var err error
@@ -245,11 +255,11 @@ func (s *Mux) writeSession() {
 		packs := make([]*muxPackager, 0, 16)
 		vec := make(net.Buffers, 0, 32)
 		for {
-			if s.IsClose {
+			if s.IsClosed() {
 				break
 			}
 			pack := s.writeQueue.Pop()
-			if s.IsClose {
+			if s.IsClosed() {
 				break
 			}
 			bufs, size := vec[:0], 0
@@ -301,7 +311,7 @@ func (s *Mux) ping() {
 		ticker := time.NewTicker(s.pingInterval)
 		defer ticker.Stop()
 		for {
-			if s.IsClose {
+			if s.IsClosed() {
 				break
 			}
 			select {
@@ -324,7 +334,7 @@ func (s *Mux) ping() {
 		var now time.Time
 		var data []byte
 		for {
-			if s.IsClose {
+			if s.IsClosed() {
 				break
 			}
 			select {
@@ -341,7 +351,7 @@ func (s *Mux) ping() {
 				// convert float64 to bits, store it atomic
 				//log.Println("ping", math.Float64frombits(atomic.LoadUint64(&s.latency)))
 			}
-			if cap(data) > 0 && !s.IsClose {
+			if cap(data) > 0 && !s.IsClosed() {
 				windowBuff.Put(data)
 			}
 		}
@@ -352,11 +362,11 @@ func (s *Mux) readSession() {
 	go func() {
 		var connection *conn
 		for {
-			if s.IsClose {
+			if s.IsClosed() {
 				break
 			}
 			connection = s.newConnQueue.Pop()
-			if s.IsClose {
+			if s.IsClosed() {
 				break // make sure that is closed
 			}
 			atomic.AddInt32(&s.pendingAccept, -1)
@@ -373,7 +383,7 @@ func (s *Mux) readSession() {
 		var l uint16
 		var err error
 		for {
-			if s.IsClose {
+			if s.IsClosed() {
 				return
 			}
 			pack = muxPack.Get()
@@ -480,12 +490,11 @@ func (s *Mux) newMsg(connection *conn, pack *muxPackager) (err error) {
 
 func (s *Mux) Close() (err error) {
 	err = errors.New("the mux has closed")
-	// Once, not just the IsClose check: the bridge closes a client's muxes
+	// Once, not just the IsClosed check: the bridge closes a client's muxes
 	// while their own read and write loops may be closing them on an error,
 	// and a second pass would close newConnCh again and panic.
 	s.closeOnce.Do(func() {
 		err = nil
-		s.IsClose = true
 		log.Println("close mux")
 		s.connMap.Close()
 		//s.connMap = nil

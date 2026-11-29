@@ -541,7 +541,7 @@ func (s *Bridge) ping() {
 					}
 					return true
 				}
-				if v.tunnel.IsClose {
+				if v.tunnel.IsClosed() {
 					arr = append(arr, key.(int))
 				}
 				return true

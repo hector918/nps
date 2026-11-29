@@ -245,7 +245,7 @@ func TestHealthyFollowsThePings(t *testing.T) {
 	if silent.Healthy() {
 		t.Fatal("a mux whose peer never answers stays healthy")
 	}
-	if silent.IsClose {
+	if silent.IsClosed() {
 		t.Fatal("it should not be closed on this account yet")
 	}
 }

@@ -168,7 +168,7 @@ func (Self *sendQueue) Stop() {
 type connQueue struct {
 	chain    *bufChain
 	starving uint8
-	stop     bool
+	stop     int32 // 0/1; read in Pop's fast path with no lock held, so plain bool raced Stop's write
 	cond     *sync.Cond
 }
 
@@ -192,7 +192,7 @@ func (Self *connQueue) Pop() (connection *conn) {
 		if connection != nil {
 			return
 		}
-		if Self.stop {
+		if atomic.LoadInt32(&Self.stop) != 0 {
 			return
 		}
 		if iter {
@@ -205,7 +205,7 @@ func (Self *connQueue) Pop() (connection *conn) {
 	Self.cond.L.Lock()
 	defer Self.cond.L.Unlock()
 	for connection = Self.TryPop(); connection == nil; {
-		if Self.stop {
+		if atomic.LoadInt32(&Self.stop) != 0 {
 			return
 		}
 		Self.cond.Wait()
@@ -225,7 +225,7 @@ func (Self *connQueue) TryPop() (connection *conn) {
 }
 
 func (Self *connQueue) Stop() {
-	Self.stop = true
+	atomic.StoreInt32(&Self.stop, 1)
 	Self.cond.Broadcast()
 }
 
