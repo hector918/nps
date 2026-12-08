@@ -179,10 +179,14 @@ re:
 	}
 
 	c.Close()
+	// Logged on every reconnect (this is inside the "re" loop), so printing
+	// the actual secret here means npc.log accumulates it over and over: the
+	// client's vkey, or the configured web password, in plain text in a file
+	// far more widely readable than the config it came from.
 	if cnf.CommonConfig.Client.WebUserName == "" || cnf.CommonConfig.Client.WebPassword == "" {
-		logs.Notice("web access login username:user password:%s", vkey)
+		logs.Notice("web access login username:user password:<the client's vkey, see its configuration>")
 	} else {
-		logs.Notice("web access login username:%s password:%s", cnf.CommonConfig.Client.WebUserName, cnf.CommonConfig.Client.WebPassword)
+		logs.Notice("web access login username:%s password:<see configuration>", cnf.CommonConfig.Client.WebUserName)
 	}
 	NewRPClient(cnf.CommonConfig.Server, vkey, cnf.CommonConfig.Tp, cnf.CommonConfig.ProxyUrl, cnf, cnf.CommonConfig.DisconnectTime).Start()
 	CloseLocalServer()

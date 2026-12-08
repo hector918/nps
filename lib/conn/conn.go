@@ -351,7 +351,12 @@ func SetUdpSession(sess *kcp.UDPSession) {
 	sess.SetWindowSize(1024, 1024)
 	sess.SetReadBuffer(64 * 1024)
 	sess.SetWriteBuffer(64 * 1024)
-	sess.SetNoDelay(1, 10, 2, 1)
+	// nc=0, not 1: with congestion control off, a sustained stream pushes up
+	// to the whole window regardless of loss or delay, which on a
+	// bandwidth-constrained link (a home upload, say) fills every buffer on
+	// the path and stalls everything else sharing it for as long as the
+	// stream runs. Congestion control lets this back off instead.
+	sess.SetNoDelay(1, 10, 2, 0)
 	sess.SetMtu(1600)
 	sess.SetACKNoDelay(true)
 	sess.SetWriteDelay(false)
