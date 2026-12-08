@@ -3,7 +3,9 @@ package client
 import (
 	"bufio"
 	"bytes"
+	"crypto/tls"
 	"ehang.io/nps-mux"
+	"errors"
 	"net"
 	"net/http"
 	"strconv"
@@ -13,6 +15,7 @@ import (
 	"github.com/astaxie/beego/logs"
 	"github.com/xtaci/kcp-go"
 
+	"ehang.io/nps/lib/bridgetls"
 	"ehang.io/nps/lib/common"
 	"ehang.io/nps/lib/config"
 	"ehang.io/nps/lib/conn"
@@ -159,6 +162,15 @@ func (s *TRPClient) newUdpConn(localAddr, rAddr string, md5Password string) {
 		return
 	}
 	logs.Trace("start local p2p udp listen, local address", localConn.LocalAddr().String())
+	// A certificate exists only to carry a key for the TLS handshake that
+	// follows; nothing checks it, so one per listen is enough, not one per
+	// connection accepted below.
+	tlsConfig, err := bridgetls.ServerConfig()
+	if err != nil {
+		logs.Error(err)
+		l.Close()
+		return
+	}
 	for {
 		udpTunnel, err := l.AcceptKCP()
 		if err != nil {
@@ -166,16 +178,81 @@ func (s *TRPClient) newUdpConn(localAddr, rAddr string, md5Password string) {
 			l.Close()
 			return
 		}
-		if udpTunnel.RemoteAddr().String() == string(remoteAddress) {
-			conn.SetUdpSession(udpTunnel)
-			logs.Trace("successful connection with client ,address %s", udpTunnel.RemoteAddr().String())
-			//read link info from remote
-			conn.Accept(nps_mux.NewMux(udpTunnel, s.bridgeConnType, s.disconnectTime), func(c net.Conn) {
-				go s.handleChan(c)
-			})
-			break
+		if udpTunnel.RemoteAddr().String() != string(remoteAddress) {
+			continue
 		}
+		conn.SetUdpSession(udpTunnel)
+		logs.Trace("successful connection with client ,address %s", udpTunnel.RemoteAddr().String())
+		secured, err := p2pSecureAccept(udpTunnel, tlsConfig, md5Password)
+		if err != nil {
+			// Rejecting this one connection, not the listen: a genuine visitor
+			// may still be about to punch through behind it.
+			logs.Error(err)
+			udpTunnel.Close()
+			continue
+		}
+		//read link info from remote
+		conn.Accept(nps_mux.NewMux(secured, s.bridgeConnType, s.disconnectTime), func(c net.Conn) {
+			go s.handleChan(c)
+		})
+		break
 	}
+}
+
+// p2pSecureAccept is the provider side of p2pSecureDial: a TLS handshake,
+// then a check that whoever is on the other end can prove they hold this
+// tunnel's password, the one secret both ends have without it ever crossing
+// the wire for this.
+func p2pSecureAccept(raw net.Conn, tlsConfig *tls.Config, key string) (net.Conn, error) {
+	secured, err := bridgetls.Server(raw, tlsConfig)
+	if err != nil {
+		return nil, err
+	}
+	c := conn.NewConn(secured)
+	// A deadline on both directions, not just reads: the two writes below
+	// (the rejection and the success reply) go straight to the KCP session
+	// with nothing else bounding them, and this call runs inline in
+	// newUdpConn's accept loop, not its own goroutine -- a peer that
+	// completes the handshake and then stops reading would otherwise block
+	// that loop forever instead of for at most this long.
+	secured.SetDeadline(time.Now().Add(10 * time.Second))
+	defer secured.SetDeadline(time.Time{})
+	protocol, err := c.GetShortLenContent()
+	if err != nil {
+		secured.Close()
+		return nil, err
+	}
+	vs, err := c.GetShortLenContent()
+	if err != nil {
+		secured.Close()
+		return nil, err
+	}
+	flag, err := c.ReadFlag()
+	if err != nil {
+		secured.Close()
+		return nil, err
+	}
+	proof, err := c.GetShortContent(bridgetls.ProofLen)
+	if err != nil {
+		secured.Close()
+		return nil, err
+	}
+	exporter, err := bridgetls.Exporter(secured)
+	if err != nil {
+		secured.Close()
+		return nil, err
+	}
+	hello := bridgetls.Hello(string(protocol), string(vs), flag)
+	if !bridgetls.Equal(bridgetls.ClientProof(key, exporter, hello), proof) {
+		c.Write([]byte(common.VERIFY_EER))
+		secured.Close()
+		return nil, errors.New("p2p: a connection proved it did not hold this tunnel's password")
+	}
+	if _, err := c.Write(append([]byte(common.VERIFY_SUCCESS), bridgetls.ServerProof(key, exporter, proof)...)); err != nil {
+		secured.Close()
+		return nil, err
+	}
+	return secured, nil
 }
 
 //pmux tunnel

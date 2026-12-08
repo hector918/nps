@@ -8,11 +8,13 @@ import (
 	"time"
 
 	"ehang.io/nps-mux"
+	"ehang.io/nps/lib/bridgetls"
 	"ehang.io/nps/lib/common"
 	"ehang.io/nps/lib/config"
 	"ehang.io/nps/lib/conn"
 	"ehang.io/nps/lib/crypt"
 	"ehang.io/nps/lib/file"
+	"ehang.io/nps/lib/version"
 	"github.com/astaxie/beego/logs"
 	"github.com/xtaci/kcp-go"
 )
@@ -191,7 +193,60 @@ func (s *p2pSession) dial() (*nps_mux.Mux, error) {
 	}
 	logs.Trace("successful create a connection with server", remoteAddress)
 	conn.SetUdpSession(udpTunnel)
-	return nps_mux.NewMux(udpTunnel, "kcp", s.cfg.DisconnectTime), nil
+	secured, err := p2pSecureDial(udpTunnel, crypt.Md5(s.l.Password))
+	if err != nil {
+		udpTunnel.Close()
+		return nil, err
+	}
+	return nps_mux.NewMux(secured, "kcp", s.cfg.DisconnectTime), nil
+}
+
+// p2pSecureDial is the visitor side of securing a freshly hole-punched KCP
+// session: a TLS handshake, then a proof that this end holds the tunnel's
+// password, and a check of the provider's answering proof, so the stream
+// that follows cannot be read or forged by whoever else is on the NAT-punched
+// path. It is the same HMAC-over-the-TLS-exporter scheme the bridge
+// connection uses for vkey (see lib/bridgetls), keyed by this tunnel's
+// password instead: a p2p session has no vkey of its own, but the password
+// is likewise known to both ends and never has to cross the wire for this.
+func p2pSecureDial(raw net.Conn, key string) (net.Conn, error) {
+	secured, err := bridgetls.Client(raw, bridgetls.ClientConfig())
+	if err != nil {
+		return nil, err
+	}
+	exporter, err := bridgetls.Exporter(secured)
+	if err != nil {
+		secured.Close()
+		return nil, err
+	}
+	hello := bridgetls.Hello(version.Protocol, version.VERSION, common.WORK_P2P_VISITOR)
+	proof := bridgetls.ClientProof(key, exporter, hello)
+	secured.SetDeadline(time.Now().Add(10 * time.Second))
+	defer secured.SetDeadline(time.Time{})
+	if _, err := secured.Write(append(hello, proof...)); err != nil {
+		secured.Close()
+		return nil, err
+	}
+	c := conn.NewConn(secured)
+	flag, err := c.ReadFlag()
+	if err != nil {
+		secured.Close()
+		return nil, err
+	}
+	if flag != common.VERIFY_SUCCESS {
+		secured.Close()
+		return nil, errors.New("p2p: the peer did not accept this tunnel's password")
+	}
+	got, err := c.GetShortContent(bridgetls.ProofLen)
+	if err != nil {
+		secured.Close()
+		return nil, err
+	}
+	if !bridgetls.Equal(got, bridgetls.ServerProof(key, exporter, proof)) {
+		secured.Close()
+		return nil, errors.New("p2p: ALERT the peer did not prove it holds this tunnel's password: may be a man in the middle")
+	}
+	return secured, nil
 }
 
 // SendLinkInfo implements server/proxy.NetBridge: open a stream on the
